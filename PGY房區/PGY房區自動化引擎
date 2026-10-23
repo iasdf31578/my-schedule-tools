@@ -49,6 +49,7 @@ DANSHUI_WEEK_MODE = "calendar"
 TAIPEI_HARD_EXCLUDE_KEYWORDS = ["值班", "門診+碎石", "VS-Room-7", "台北白班", "二線"]
 DANSHUI_HARD_EXCLUDE_KEYWORDS = ["16~外", "門診", "特", "值班R", "白班R"]
 
+MENTOR_CONFLICT_ENABLED = True   # 導師互斥開關：True = 啟用（預設），False = 關閉
 MENTOR_CONFLICT_PAIRS = [("黃雅嫻", "楊承憲")]  # 導師互斥配對（雙向）
 
 ATTENDING_MAX_ROWS, ATTENDING_MAX_COLS = 33, 27
@@ -467,6 +468,8 @@ def generate_schedule(attending, pgy_info, pgy_daily_rows, national_holidays):
     is_pgy2 = lambda n: pgy_info[n]['level'].upper().replace(' ', '').startswith('PGY2')
 
     def conflict(n, att):
+        if not MENTOR_CONFLICT_ENABLED:
+            return False
         ms = mentors_of(n)
         return any((a in ms and att == b) or (b in ms and att == a) for a, b in MENTOR_CONFLICT_PAIRS)
 
@@ -627,6 +630,10 @@ def run_schedule(sheet_id_ss, national_holidays):
                              ("淡水", attending['danshui_cols'], DANSHUI_HARD_EXCLUDE_KEYWORDS)):
         excluded = [attending['labels'][c] for c in cols if matched_keyword(attending['labels'][c], kws)]
         print(f"{title}房區排除：{'、'.join(excluded) or '無'}")
+    if MENTOR_CONFLICT_ENABLED:
+        print("導師互斥：開啟 " + ('、'.join(f"{a}↔{b}" for a, b in MENTOR_CONFLICT_PAIRS) or '（無配對）'))
+    else:
+        print("導師互斥：關閉")
 
     output, clinic_done, ward_count, meet_total, warnings = generate_schedule(
         attending, pgy_info, pgy_daily_rows, national_holidays)
