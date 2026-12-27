@@ -7,7 +7,7 @@
 #      (PGY1在左、PGY2在右；特休標黃；週末＋平日國定假日標灰；淡水週標淺藍)
 #   2. 暫停，你到表上確認/修改後按 Enter
 #   3. 讀回這份表（含你的修改）→ 排班 → 結果直接覆寫在同一份表上
-# 原本的 CR排課、主治醫師房區表只讀不寫。
+# 原本的 CR排課、主治醫師房區表、值班工作表只讀不寫。
 # =========================================================
 
 # ---------------------------------------------------------
@@ -32,10 +32,11 @@ sheets_service = build('sheets', 'v4', credentials=creds)
 # ---------------------------------------------------------
 CR_SHEET_ID = "1RAGJbvWGi9PdW7u_4_lJAbIwdon7zrun4Tjqs0n_IY0"          # CR排課（只讀）
 ATTENDING_SHEET_ID = "1Wmmn2oo_ofRa0a7fDg5VIhSMpXsLdpr9LoHG15faOWQ"   # 主治醫師房區表（只讀）
-TARGET_TAB = "202610"  # 分頁名稱(年月)
+DUTY_SHEET_ID = "1NJB2wY3SdICtF1zahc2PgsNlYK7xYSBGN-aDpVxEsDI"        # 麻醉部值班工作表（只讀，用右上角代號區分辨主治/住院醫師）
+TARGET_TAB = "202701"  # 分頁名稱(年月)
 
 # 平日國定假日：None = 從CR月曆自動偵測後請你確認；也可直接填 [9, 26]，沒有填 []
-NATIONAL_HOLIDAYS = None
+NATIONAL_HOLIDAYS = [1]
 
 # 已經產生過初始表、只想重排：把那份表的ID(網址 /d/ 後面那串)貼這裡，會跳過產生初始表
 EXISTING_SHEET_ID = ""
@@ -49,8 +50,10 @@ DANSHUI_WEEK_MODE = "calendar"
 TAIPEI_HARD_EXCLUDE_KEYWORDS = ["值班", "門診+碎石", "VS-Room-7", "台北白班", "二線"]
 DANSHUI_HARD_EXCLUDE_KEYWORDS = ["16~外", "門診", "特", "值班R", "白班R"]
 
+TAIPEI_CLINIC_KEYWORD = "門診"  # 主治醫師房區表「台北」標題含此字的欄位 = 當天麻評門診醫師
+
 MENTOR_CONFLICT_ENABLED = True   # 導師互斥開關：True = 啟用（預設），False = 關閉
-MENTOR_CONFLICT_PAIRS = [("黃雅嫻", "楊承憲")]  # 導師互斥配對（雙向）
+MENTOR_CONFLICT_PAIRS = [("黃雅嫻", "楊承憲")]  # 導師互斥配對（雙向；房區、淡水、門診都適用）
 
 ATTENDING_MAX_ROWS, ATTENDING_MAX_COLS = 33, 27
 PGY_MAX_ROWS, PGY_MAX_COLS = 40, 60
@@ -394,6 +397,34 @@ def extract_name(text):
     return m.group(0) if m else text.strip()
 
 
+_CODE_ENTRY = re.compile(r'([A-Za-z])\s*([一-鿿]{2,4})\s*\d*')
+
+
+def read_doctor_roles():
+    """值班工作表的代號區 → (主治醫師set, 住院醫師set)。大寫代號(A陳建全4792)=主治；小寫代號(a余宣德6316)=住院"""
+    if TARGET_TAB not in list_tabs(DUTY_SHEET_ID):
+        raise ValueError(f"值班工作表沒有「{TARGET_TAB}」分頁")
+    values = read_values(DUTY_SHEET_ID, TARGET_TAB, max_rows=60, max_cols=60)
+    pos = next(((r, c) for r in range(len(values)) for c in range(len(values[r]))
+                if _v(values, r, c) == '代號'), None)
+    if pos is None:
+        raise ValueError("值班工作表找不到「代號」區")
+    attendings, residents = set(), set()
+    for r in range(pos[0] + 1, len(values)):
+        for c in (pos[1], pos[1] + 1):  # 左排主治、右排住院
+            m = _CODE_ENTRY.fullmatch(_v(values, r, c))
+            if m:
+                (attendings if m.group(1).isupper() else residents).add(m.group(2))
+    if not attendings or not residents:
+        raise ValueError("值班工作表「代號」區讀不到主治或住院醫師名單")
+    return attendings, residents
+
+
+def clinic_doctor(day_attending):
+    """當天台北麻評門診醫師姓名；沒有門診回傳空字串"""
+    return next((n for label, n in day_attending['taipei'].items() if TAIPEI_CLINIC_KEYWORD in label), '')
+
+
 def parse_attending_sheet(grid, max_cols):
     """第2列=標題；C欄起到"台北白班"(含)=台北，其後兩欄日期鏡像(跳過)，再來=淡水"""
     labels, taipei_cols, danshui_cols = {}, [], []
@@ -461,7 +492,7 @@ def matched_keyword(label, keywords):
     return None
 
 
-def generate_schedule(attending, pgy_info, pgy_daily_rows, national_holidays):
+def generate_schedule(attending, pgy_info, pgy_daily_rows, national_holidays, attending_names, resident_names):
     rng = random.Random(RANDOM_SEED)
     year, month = target_year_month()
     mentors_of = lambda n: {pgy_info[n]['mentor_up'], pgy_info[n]['mentor_down']}
@@ -533,8 +564,13 @@ def generate_schedule(attending, pgy_info, pgy_daily_rows, national_holidays):
                 warnings.append(f"{month}/{day} {n}（淡水無可用醫師）")
 
         need = list(pending)
-        if special_ok:  # 麻評門診：左到右輪流，每人一次
-            c = next((n for n in need if not clinic_done[n]), None)
+        # 麻評門診：左到右輪流，每人一次，一天最多一位；只跟主治醫師，
+        # 遇到住院醫師門診就跳過，原本輪到的人順延到下一個主治醫師門診日
+        doc = clinic_doctor(att)
+        if special_ok and doc and doc not in attending_names and doc not in resident_names:
+            print(f"⚠ {month}/{day} 門診醫師「{doc}」不在代號區，當天不排PGY門診")
+        if special_ok and doc in attending_names:
+            c = next((n for n in need if not clinic_done[n] and not conflict(n, doc)), None)  # 互斥者留到下一個門診日
             if c:
                 clinic_done[c] = True
                 out[c] = {'text': '麻評門診', 'color': 'clinic'}
@@ -620,7 +656,7 @@ def build_result_rows(output, pgy_info, pgy_daily_rows):
     return rows
 
 
-def run_schedule(sheet_id_ss, national_holidays):
+def run_schedule(sheet_id_ss, national_holidays, attending_names, resident_names):
     attending_grid = read_sheet_grid(ATTENDING_SHEET_ID, TARGET_TAB, ATTENDING_MAX_ROWS, ATTENDING_MAX_COLS)
     attending = parse_attending_sheet(attending_grid, ATTENDING_MAX_COLS)
     pgy_info, pgy_daily_rows = parse_pgy_sheet(
@@ -636,9 +672,24 @@ def run_schedule(sheet_id_ss, national_holidays):
         print("導師互斥：關閉")
 
     output, clinic_done, ward_count, meet_total, warnings = generate_schedule(
-        attending, pgy_info, pgy_daily_rows, national_holidays)
+        attending, pgy_info, pgy_daily_rows, national_holidays, attending_names, resident_names)
 
     write_rows(sheet_id_ss, list_tabs(sheet_id_ss)[TARGET_TAB], build_result_rows(output, pgy_info, pgy_daily_rows))
+
+    year, month = target_year_month()
+    print("\n麻評門診：")
+    no_clinic = [n for n in pgy_info if not clinic_done[n]]
+    clinic_days = [d for d in output if any(i['color'] == 'clinic' for i in output[d].values())]
+    last_needed = max(output) if no_clinic else max(clinic_days, default=0)  # 全部排完後的日子不用再列
+    for day in sorted(output):
+        doc = clinic_doctor(attending['daily'][day])
+        pgy = next((n for n in pgy_info if output[day].get(n, {}).get('color') == 'clinic'), None)
+        if pgy:
+            print(f"  {month}/{day} {pgy}（跟 {doc}）")
+        elif doc in resident_names and day <= last_needed and not is_weekend(year, month, day):
+            print(f"  {month}/{day} 不排（住院醫師 {doc} 門診）")
+    if no_clinic:
+        print(f"  ⚠ 本月主治醫師門診日不足或導師互斥，未排到：{'、'.join(no_clinic)}")
 
     print("\n姓名　麻評門診　病房評估　遇到導師")
     for n in pgy_info:
@@ -650,6 +701,7 @@ def run_schedule(sheet_id_ss, national_holidays):
 # ---------------------------------------------------------
 # Cell 6：主程式（執行這格）
 # ---------------------------------------------------------
+attending_names, resident_names = read_doctor_roles()
 if EXISTING_SHEET_ID:
     sheet_id_ss = EXISTING_SHEET_ID
     national_holidays = list(NATIONAL_HOLIDAYS or [])
@@ -658,5 +710,5 @@ else:
     sheet_id_ss, national_holidays = create_initial_sheet()
     print(f"\n初始表：{sheet_url(sheet_id_ss)}")
 input("確認格式與淡水日期（可直接在表上修改）後，按 Enter 開始排班：")
-run_schedule(sheet_id_ss, national_holidays)
+run_schedule(sheet_id_ss, national_holidays, attending_names, resident_names)
 print(f"\n完成：{sheet_url(sheet_id_ss)}")
